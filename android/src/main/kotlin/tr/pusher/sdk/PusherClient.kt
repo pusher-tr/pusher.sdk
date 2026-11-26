@@ -20,6 +20,10 @@ object PusherClient {
   const val STATUS_DELIVERED = 1
   const val STATUS_OPENED = 2
 
+  /// Invoked when a `/hi` request succeeds with the resolved canonical `clientId`.
+  @Volatile
+  var onHelloComplete: ((String) -> Unit)? = null
+
   private val retryDelaysSeconds = longArrayOf(30, 120, 600, 1800, 3600)
 
   private class HttpFailure(val code: Int, message: String) : IOException(message)
@@ -46,11 +50,15 @@ object PusherClient {
     appVersion: String? = null,
     brand: String? = null,
     model: String? = null,
+    client: String? = null,
   ) {
     if (!PusherConfig.isReady(context)) {
       PusherLog.w("hello skip: config not ready")
+      onHelloComplete?.invoke(PusherConfig.resolveClientId(context))
       return
     }
+
+    PusherConfig.saveClient(context, client)
 
     if (isEmulator != null &&
       debugMode != null &&
@@ -129,7 +137,7 @@ object PusherClient {
     PusherConfig.enqueuePending(app, item)
     val delayMs = if (item.kind == PusherPending.KIND_RECEIPT && item.status == STATUS_DELIVERED) {
       // Spread delivered receipts within Android's 10s BroadcastReceiver.goAsync ANR window.
-      val maxJitter = if (shortTimeout) 4_001L else 7_001L
+      val maxJitter = if (shortTimeout) 2_501L else 7_001L
       java.util.concurrent.ThreadLocalRandom.current().nextLong(0, maxJitter)
     } else {
       0L
@@ -140,10 +148,13 @@ object PusherClient {
     }
     executor.schedule({
       deferredKeys.remove(key)
-      try {
-        if (send(app, item, shortTimeout)) flush(app)
+      val ok = try {
+        send(app, item, shortTimeout)
       } finally {
         onDone?.invoke()
+      }
+      if (ok) {
+        flush(app)
       }
     }, delayMs, TimeUnit.MILLISECONDS)
   }
@@ -172,12 +183,18 @@ object PusherClient {
     } catch (error: HttpFailure) {
       val retryable = error.code == 408 || error.code == 429 || error.code >= 500
       PusherLog.e("${item.kind} failed: ${error.message}", error)
+      if (item.kind == PusherPending.KIND_HELLO) {
+        onHelloComplete?.invoke(PusherConfig.resolveClientId(app))
+      }
       if (!retryable) {
         PusherConfig.removePending(app, item)
         return true
       }
     } catch (error: Exception) {
       PusherLog.e("${item.kind} failed: ${error.message}", error)
+      if (item.kind == PusherPending.KIND_HELLO) {
+        onHelloComplete?.invoke(PusherConfig.resolveClientId(app))
+      }
     }
 
     PusherConfig.enqueuePending(app, item)
@@ -203,9 +220,10 @@ object PusherClient {
     val statsKey = PusherConfig.statsKey(context)
       ?: throw IllegalStateException("statsKey is null")
 
+    val currentClientId = PusherConfig.resolveClientId(context)
     val fields = PusherConfig.deviceFields(context)
     val body = JSONObject()
-      .put("clientId", PusherConfig.resolveClientId(context))
+      .put("clientId", currentClientId)
       .put("platform", "android")
       .put("locale", item.locale ?: Locale.getDefault().toString())
       .put("isEmulator", fields.isEmulator)
@@ -219,6 +237,7 @@ object PusherClient {
 
     val path = if (item.kind == PusherPending.KIND_HELLO) {
       item.token?.let { body.put("token", it) }
+      PusherConfig.client(context)?.let { body.put("client", it) }
       "/$projectId/hi"
     } else {
       body.put("status", item.status)
@@ -238,7 +257,7 @@ object PusherClient {
     val url = URL("${PusherConfig.baseUrl()}/v1$path")
     PusherLog.d("POST start $url body=$raw")
 
-    val timeoutMs = if (shortTimeout) 4_000 else 15_000
+    val timeoutMs = if (shortTimeout) 2_500 else 15_000
     val connection = (url.openConnection() as HttpURLConnection).apply {
       requestMethod = "POST"
       connectTimeout = timeoutMs
@@ -258,9 +277,21 @@ object PusherClient {
       if (code !in 200..299) {
         throw HttpFailure(code, "HTTP $code: $responseBody")
       }
+      if (item.kind == PusherPending.KIND_HELLO) {
+        val resolvedClientId = extractClientId(responseBody) ?: currentClientId
+        if (resolvedClientId != currentClientId) {
+          PusherConfig.saveClientId(context, resolvedClientId)
+          PusherLog.d("clientId updated from server: $resolvedClientId")
+        }
+        onHelloComplete?.invoke(resolvedClientId)
+      }
     } finally {
       connection.disconnect()
     }
+  }
+
+  private fun extractClientId(responseBody: String): String? {
+    return responseBody.trim().lowercase().takeIf { it.isNotEmpty() && it != "null" }
   }
 
   private fun readBody(connection: HttpURLConnection, code: Int): String {

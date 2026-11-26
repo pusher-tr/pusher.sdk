@@ -31,6 +31,8 @@ abstract final class Pusher {
   static String _sendBaseUrl = defaultSendBaseUrl;
   static bool _attached = false;
   static bool _initialized = false;
+  static bool _channelHandlerSet = false;
+  static Completer<void>? _helloReady;
 
   /// Non-error diagnostics. Defaults to [kDebugMode]; set via [init].
   static bool _logsEnabled = kDebugMode;
@@ -38,11 +40,47 @@ abstract final class Pusher {
   /// True after a successful [init] in this isolate.
   static bool get isInitialized => _initialized;
 
+  /// Completes once the initial `/hi` request has finished and canonical
+  /// `clientId` is synced.
+  static Future<void> get ready => _waitHelloReady();
+
   /// Stable client install id from native storage.
   static String? get clientId => _clientId;
 
-  /// Retrieves the stable client id from native storage.
+  static Future<void> _waitHelloReady() async {
+    final completer = _helloReady;
+    if (completer != null && !completer.isCompleted) {
+      await completer.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {},
+      );
+    }
+  }
+
+  static void _ensureChannelHandler() {
+    if (_channelHandlerSet) {
+      return;
+    }
+    _channelHandlerSet = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onHelloReady') {
+        final resolved = (call.arguments as String?)?.trim().toLowerCase();
+        if (resolved != null && resolved.isNotEmpty) {
+          _clientId = resolved;
+          _log('onHelloReady clientId=$_clientId');
+        }
+        final completer = _helloReady;
+        if (completer != null && !completer.isCompleted) {
+          completer.complete();
+        }
+      }
+    });
+  }
+
+  /// Retrieves the stable client id from native storage after `/hi` completes.
   static Future<String?> getClientId() async {
+    await _waitHelloReady();
+
     if (_clientId != null) {
       return _clientId;
     }
@@ -109,13 +147,16 @@ abstract final class Pusher {
 
     _log('init start projectId=$pid');
 
+    _ensureChannelHandler();
+    _helloReady = Completer<void>();
+
     final args = await _helloArgs(projectId: pid, statsKey: key);
     args['enableLogs'] = _logsEnabled;
 
     final id = await _channel.invokeMethod<String>('init', args);
-    _clientId = id?.toLowerCase();
+    _clientId ??= id?.toLowerCase();
     _initialized = true;
-    _log('init ok clientId=$id');
+    _log('init ok clientId=$_clientId');
     attach();
   }
 
@@ -226,6 +267,11 @@ abstract final class Pusher {
       unawaited(_receiptFromMessage(message, .opened));
     });
 
+    FirebaseMessaging.instance.onTokenRefresh.listen((token) {
+      _log('onTokenRefresh');
+      unawaited(syncToken(token: token));
+    });
+
     unawaited(_openFromTerminated());
   }
 
@@ -256,6 +302,8 @@ abstract final class Pusher {
       _log('hello skip: unsupported platform');
       return;
     }
+
+    await _waitHelloReady();
 
     final args = await _helloArgs(token: token);
     _log('hello invoke token=${args['token'] != null}');
@@ -297,6 +345,8 @@ abstract final class Pusher {
       _log('receipt skip: unsupported platform');
       return;
     }
+
+    await _waitHelloReady();
 
     _log('receipt invoke nid=$trimmed status=${status.id}');
     await _channel.invokeMethod<void>('receipt', {
@@ -352,6 +402,7 @@ abstract final class Pusher {
       'appVersion': ?device?.appVersion,
       'brand': ?device?.brand,
       'model': ?device?.model,
+      'client': ?device?.client,
     };
   }
 
@@ -365,6 +416,7 @@ abstract final class Pusher {
       String appVersion,
       String brand,
       String model,
+      String? client,
     })?
   >
   _deviceInfo() async {
@@ -375,6 +427,10 @@ abstract final class Pusher {
       final appVersion = info.appVersion.trim();
       final brand = info.brand.trim();
       final model = info.model.trim();
+      final rawUuid = info.uuid.trim();
+      final client = rawUuid.isNotEmpty && rawUuid.toLowerCase() != 'n/a'
+          ? rawUuid
+          : null;
 
       if (appVersionCode.isEmpty ||
           osVersion.isEmpty ||
@@ -393,6 +449,7 @@ abstract final class Pusher {
         appVersion: appVersion,
         brand: brand,
         model: model,
+        client: client,
       );
     } on Object catch (error) {
       _logError('deviceInfo error: $error');

@@ -61,6 +61,7 @@ internal object PusherConfig {
   const val PROJECT_ID = "pusher.project_id"
   const val STATS_KEY = "pusher.stats_key"
   const val CLIENT_ID = "pusher.clientId"
+  const val CLIENT = "pusher.client"
   /** Pre-clientId install id key; migrated into [CLIENT_ID] on read. */
   private const val LEGACY_CLIENT_ID = "pusher.device_id"
   const val IS_EMULATOR = "pusher.is_emulator"
@@ -223,6 +224,26 @@ internal object PusherConfig {
     val created = UUID.randomUUID().toString().lowercase()
     prefs.edit().putString(CLIENT_ID, created).apply()
     return created
+  }
+
+  /// Overwrites the persisted install id with the canonical id returned by `/hi`.
+  fun saveClientId(context: Context, clientId: String) {
+    val clean = clientId.trim().lowercase()
+    if (clean.isEmpty()) return
+    prefs(context).edit().putString(CLIENT_ID, clean).remove(LEGACY_CLIENT_ID).apply()
+  }
+
+  /// Persists the hardware/platform device id (`client`) sent with `/hi`.
+  fun saveClient(context: Context, client: String?) {
+    val clean = client?.trim()?.takeIf { it.isNotEmpty() && !it.equals("n/a", ignoreCase = true) }
+      ?: return
+    prefs(context).edit().putString(CLIENT, clean).apply()
+  }
+
+  /// Last saved hardware/platform device id (`client`), or null.
+  fun client(context: Context): String? {
+    return prefs(context).getString(CLIENT, null)?.trim()
+      ?.takeIf { it.isNotEmpty() && !it.equals("n/a", ignoreCase = true) }
   }
 
   fun isReady(context: Context): Boolean {

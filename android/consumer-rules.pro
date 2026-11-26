@@ -1,0 +1,1 @@
+-keep class tr.pusher.sdk.** { *; }

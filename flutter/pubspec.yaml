@@ -1,7 +1,7 @@
 name: pusher
 description: Pusher mobile SDK — device hello and notification receipts.
 publish_to: none
-version: 0.0.4
+version: 1.0.0
 homepage: https://github.com/pusher-tr/sdk
 
 environment:

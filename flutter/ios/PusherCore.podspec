@@ -3,7 +3,7 @@
 # pusher.framework beside the Flutter plugin target (archive conflict).
 #
 version_file = File.expand_path('../../VERSION', __dir__)
-sdk_version = File.exist?(version_file) ? File.read(version_file).strip : '0.0.4'
+sdk_version = File.exist?(version_file) ? File.read(version_file).strip : '1.0.0'
 
 Pod::Spec.new do |s|
   s.name             = 'PusherCore'

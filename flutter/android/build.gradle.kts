@@ -1,5 +1,5 @@
 group = "tr.pusher.sdk"
-version = file("../../VERSION").takeIf { it.exists() }?.readText()?.trim() ?: "0.0.4"
+version = file("../../VERSION").takeIf { it.exists() }?.readText()?.trim() ?: "1.0.0"
 
 buildscript {
     repositories {
@@ -39,6 +39,7 @@ android {
 
     defaultConfig {
         minSdk = 24
+        consumerProguardFiles("consumer-rules.pro")
         buildConfigField("String", "SDK_VERSION", "\"$version\"")
     }
 

@@ -6,7 +6,7 @@
   var sendBaseUrl = 'https://send.pusher.tr';
   var projectId = '';
   var statsKey = '';
-  var sdkVersion = '0.0.2';
+  var sdkVersion = '1.0.0';
 
   function trim(value) {
     return value == null ? '' : String(value).trim();
@@ -37,6 +37,16 @@
       }
     }
     return id;
+  }
+
+  function saveClientId(nextId) {
+    var clean = trim(nextId).toLowerCase();
+    if (!clean || clean === 'null') return;
+    try {
+      localStorage.setItem('pusher.clientId', clean);
+    } catch (error) {
+      /* private mode */
+    }
   }
 
   function bytesToBase64(bytes) {
@@ -172,6 +182,12 @@
     }
     return post(statsBaseUrl, path, fields).then(
       function (res) {
+        if (item.kind === 'hello' && typeof res === 'string') {
+          var resolved = trim(res);
+          if (resolved && resolved.toLowerCase() !== clientId().toLowerCase()) {
+            saveClientId(resolved);
+          }
+        }
         removePending(item);
         retryAttempt = 0;
         return res;
@@ -217,15 +233,26 @@
         body: body,
       });
     }).then(function (response) {
-      return response.json().catch(function () {
-        return {};
-      }).then(function (json) {
+      if (response.status === 204) {
+        return null;
+      }
+      return response.text().then(function (text) {
+        var trimmed = trim(text);
+        var parsed = trimmed;
+        if (trimmed && trimmed.charAt(0) === '{') {
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch (e) {
+            parsed = trimmed;
+          }
+        }
         if (!response.ok) {
-          var err = new Error((json && json.message) || ('HTTP ' + response.status));
+          var msg = (parsed && typeof parsed === 'object' && parsed.message) || ('HTTP ' + response.status);
+          var err = new Error(msg);
           err.status = response.status;
           throw err;
         }
-        return json;
+        return parsed;
       });
     });
   }
