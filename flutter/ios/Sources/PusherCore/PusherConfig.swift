@@ -34,6 +34,7 @@ public enum PusherConfig {
   public static let projectIdKey = "pusher.project_id"
   public static let statsKeyKey = "pusher.stats_key"
   public static let clientIdKey = "pusher.clientId"
+  public static let clientKey = "pusher.client"
   /// Pre-clientId install id key; migrated into [clientIdKey] on read.
   private static let legacyClientIdKey = "pusher.device_id"
   public static let isEmulatorKey = "pusher.is_emulator"
@@ -47,7 +48,7 @@ public enum PusherConfig {
   public static let defaultBaseUrl = "https://stats.pusher.tr"
 
   /// Plugin version; update manually with pubspec.yaml / podspec.
-  public static let sdkVersion = "0.0.4"
+  public static let sdkVersion = "1.0.0"
 
   /// UserDefaults for the main app or the shared App Group.
   ///
@@ -77,6 +78,7 @@ public enum PusherConfig {
       projectIdKey,
       statsKeyKey,
       clientIdKey,
+      clientKey,
       legacyClientIdKey,
       isEmulatorKey,
       debugModeKey,
@@ -299,6 +301,36 @@ public enum PusherConfig {
     store.set(created, forKey: clientIdKey)
     store.synchronize()
     return created
+  }
+
+  /// Overwrites the persisted install id with the canonical id returned by `/hi`.
+  public static func saveClientId(_ clientId: String) {
+    guard let clean = trimmed(clientId)?.lowercased() else {
+      return
+    }
+    let store = defaults()
+    store.set(clean, forKey: clientIdKey)
+    store.removeObject(forKey: legacyClientIdKey)
+    store.synchronize()
+  }
+
+  /// Persists the hardware/platform device id (`client`) sent with `/hi`.
+  public static func saveClient(_ client: String?) {
+    guard let clean = trimmed(client), clean.caseInsensitiveCompare("n/a") != .orderedSame else {
+      return
+    }
+    let store = defaults()
+    store.set(clean, forKey: clientKey)
+    store.synchronize()
+  }
+
+  /// Last saved hardware/platform device id (`client`), or nil.
+  public static func client() -> String? {
+    guard let clean = trimmed(defaults().string(forKey: clientKey)),
+          clean.caseInsensitiveCompare("n/a") != .orderedSame else {
+      return nil
+    }
+    return clean
   }
 
   public static func isReady() -> Bool {

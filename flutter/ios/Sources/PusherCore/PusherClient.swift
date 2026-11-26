@@ -8,6 +8,9 @@ public enum PusherClient {
   public static let statusDelivered = 1
   public static let statusOpened = 2
 
+  /// Invoked when a `/hi` request succeeds with the resolved canonical `clientId`.
+  public static var onHelloComplete: ((String) -> Void)?
+
   private static let retryDelays: [TimeInterval] = [30, 120, 600, 1800, 3600]
   private static let queue = DispatchQueue(label: "tr.pusher.sdk.client", qos: .utility)
 
@@ -35,12 +38,16 @@ public enum PusherClient {
     osVersion: String? = nil,
     appVersion: String? = nil,
     brand: String? = nil,
-    model: String? = nil
+    model: String? = nil,
+    client: String? = nil
   ) {
     guard PusherConfig.isReady() else {
       PusherLog.w("hello skip: config not ready")
+      onHelloComplete?(PusherConfig.resolveClientId())
       return
     }
+
+    PusherConfig.saveClient(trimmed(client))
 
     if let appVersionCode = trimmed(appVersionCode),
        let isEmulator,
@@ -138,15 +145,17 @@ public enum PusherClient {
         deferredKeys.insert(key)
         queue.asyncAfter(deadline: .now() + delay) {
           deferredKeys.remove(key)
-          defer { completion?() }
-          if send(item) {
+          let ok = send(item)
+          completion?()
+          if ok {
             flush()
           }
         }
       } else {
         deferredKeys.remove(key)
-        defer { completion?() }
-        if send(item) {
+        let ok = send(item)
+        completion?()
+        if ok {
           flush()
         }
       }
@@ -175,6 +184,9 @@ public enum PusherClient {
       return true
     } catch let error as HttpFailure {
       PusherLog.e("\(item.kind.rawValue) failed: HTTP \(error.code) \(error.body)")
+      if item.kind == .hello {
+        onHelloComplete?(PusherConfig.resolveClientId())
+      }
       let retryable = error.code == 408 || error.code == 429 || error.code >= 500
       if !retryable {
         PusherConfig.removePending(item)
@@ -182,6 +194,9 @@ public enum PusherClient {
       }
     } catch {
       PusherLog.e("\(item.kind.rawValue) failed: \(error)")
+      if item.kind == .hello {
+        onHelloComplete?(PusherConfig.resolveClientId())
+      }
     }
 
     PusherConfig.enqueuePending(item)
@@ -229,6 +244,7 @@ public enum PusherClient {
     let path: String
     if item.kind == .hello {
       if let token = item.token { body["token"] = token }
+      if let hwClient = PusherConfig.client() { body["client"] = hwClient }
       path = "/\(projectId)/hi"
     } else {
       body["status"] = item.status
@@ -292,5 +308,18 @@ public enum PusherClient {
     if statusCode < 200 || statusCode > 299 {
       throw HttpFailure(code: statusCode, body: responseBody)
     }
+
+    if item.kind == .hello {
+      let resolvedClientId = extractClientId(from: responseBody) ?? clientId
+      if resolvedClientId != clientId {
+        PusherConfig.saveClientId(resolvedClientId)
+        PusherLog.d("clientId updated from server: \(resolvedClientId)")
+      }
+      onHelloComplete?(resolvedClientId)
+    }
+  }
+
+  private static func extractClientId(from responseBody: String) -> String? {
+    return trimmed(responseBody)?.lowercased()
   }
 }
