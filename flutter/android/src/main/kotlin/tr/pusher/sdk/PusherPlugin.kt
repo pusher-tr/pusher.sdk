@@ -1,8 +1,6 @@
 package tr.pusher.sdk
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -18,18 +16,11 @@ class PusherPlugin : FlutterPlugin, MethodCallHandler {
     context = binding.applicationContext
     channel = MethodChannel(binding.binaryMessenger, "pusher")
     channel.setMethodCallHandler(this)
-    val mainHandler = Handler(Looper.getMainLooper())
-    PusherClient.onHelloComplete = { resolvedId ->
-      mainHandler.post {
-        channel.invokeMethod("onHelloReady", resolvedId)
-      }
-    }
     PusherConfig.syncLogging(binding.applicationContext)
     PusherLog.d("plugin attached")
   }
 
   override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-    PusherClient.onHelloComplete = null
     channel.setMethodCallHandler(null)
     context = null
     PusherLog.d("plugin detached")
@@ -102,7 +93,6 @@ class PusherPlugin : FlutterPlugin, MethodCallHandler {
       appVersion = call.argument("appVersion"),
       brand = call.argument("brand"),
       model = call.argument("model"),
-      client = call.argument("client"),
     )
   }
 }

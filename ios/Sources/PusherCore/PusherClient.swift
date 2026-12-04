@@ -3,13 +3,10 @@ import Foundation
 /// Native signed HTTP client for hello and notification receipts.
 ///
 /// A request that fails on the network, with 408, 429 or 5xx, is saved to a disk
-/// queue and retried with backoff for up to 48 hours. Other 4xx answers are final.
+/// queue and retried with jittered backoff for up to 48 hours. Other 4xx answers are final.
 public enum PusherClient {
   public static let statusDelivered = 1
   public static let statusOpened = 2
-
-  /// Invoked when a `/hi` request succeeds with the resolved canonical `clientId`.
-  public static var onHelloComplete: ((String) -> Void)?
 
   private static let retryDelays: [TimeInterval] = [30, 120, 600, 1800, 3600]
   private static let queue = DispatchQueue(label: "tr.pusher.sdk.client", qos: .utility)
@@ -17,15 +14,29 @@ public enum PusherClient {
   /// Touched only on [queue].
   private static var attempt = 0
   private static var retryScheduled = false
-  private static var deferredKeys = Set<String>()
+  private static var scheduledKeys = Set<String>()
 
   private static func itemKey(_ item: PusherPending) -> String {
     item.kind == .hello ? "hello" : "r:\(item.nid ?? ""):\(item.status)"
   }
 
+  private static func isValidNid(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128 else {
+      return false
+    }
+    return value.unicodeScalars.allSatisfy { scalar in
+      (scalar >= "A" && scalar <= "Z") ||
+      (scalar >= "a" && scalar <= "z") ||
+      (scalar >= "0" && scalar <= "9") ||
+      scalar == "_" ||
+      scalar == "-"
+    }
+  }
+
   private struct HttpFailure: Error {
     let code: Int
     let body: String
+    let retryAfter: TimeInterval?
   }
 
   /// Posts device hello. Optional fields come from Flutter device_helpers.
@@ -38,16 +49,12 @@ public enum PusherClient {
     osVersion: String? = nil,
     appVersion: String? = nil,
     brand: String? = nil,
-    model: String? = nil,
-    client: String? = nil
+    model: String? = nil
   ) {
     guard PusherConfig.isReady() else {
       PusherLog.w("hello skip: config not ready")
-      onHelloComplete?(PusherConfig.resolveClientId())
       return
     }
-
-    PusherConfig.saveClient(trimmed(client))
 
     if let appVersionCode = trimmed(appVersionCode),
        let isEmulator,
@@ -75,7 +82,7 @@ public enum PusherClient {
     queue.async { flush() }
   }
 
-  /// Posts one receipt when [nid] is present. [completion] always fires once.
+  /// Posts one receipt when [nid] is valid. [completion] always fires once.
   public static func receipt(
     nid: String,
     status: Int,
@@ -83,7 +90,7 @@ public enum PusherClient {
   ) {
     let trimmedNid = nid.trimmingCharacters(in: .whitespacesAndNewlines)
 
-    guard !trimmedNid.isEmpty, status == statusDelivered || status == statusOpened else {
+    guard isValidNid(trimmedNid), status == statusDelivered || status == statusOpened else {
       PusherLog.w("receipt skip: nid='\(trimmedNid)' status=\(status)")
       completion?()
       return
@@ -134,6 +141,7 @@ public enum PusherClient {
   }
 
   private static func submit(_ item: PusherPending, completion: (() -> Void)? = nil) {
+    let shortTimeout = completion != nil
     // Persist immediately so neither delivered nor opened receipts are lost if NSE or app is suspended.
     PusherConfig.enqueuePending(item)
     let delay: TimeInterval = (item.kind == .receipt && item.status == statusDelivered)
@@ -141,23 +149,19 @@ public enum PusherClient {
       : 0
     let key = itemKey(item)
     queue.async {
-      if delay > 0 {
-        deferredKeys.insert(key)
-        queue.asyncAfter(deadline: .now() + delay) {
-          deferredKeys.remove(key)
-          let ok = send(item)
-          completion?()
-          if ok {
-            flush()
-          }
-        }
-      } else {
-        deferredKeys.remove(key)
-        let ok = send(item)
+      scheduledKeys.insert(key)
+      let run = {
+        scheduledKeys.remove(key)
+        let ok = send(item, shortTimeout: shortTimeout)
         completion?()
         if ok {
           flush()
         }
+      }
+      if delay > 0 {
+        queue.asyncAfter(deadline: .now() + delay, execute: run)
+      } else {
+        run()
       }
     }
   }
@@ -168,7 +172,7 @@ public enum PusherClient {
     guard !items.isEmpty else { return }
     PusherLog.d("flushing \(items.count) pending")
 
-    for item in items where !deferredKeys.contains(itemKey(item)) {
+    for item in items where !scheduledKeys.contains(itemKey(item)) {
       if !send(item) {
         return
       }
@@ -176,39 +180,42 @@ public enum PusherClient {
   }
 
   /// True when the item is done (sent or rejected for good). False when queued for retry.
-  private static func send(_ item: PusherPending) -> Bool {
+  private static func send(_ item: PusherPending, shortTimeout: Bool = false) -> Bool {
+    var retryAfter: TimeInterval?
     do {
-      try post(item)
+      try post(item, shortTimeout: shortTimeout)
       PusherConfig.removePending(item)
       attempt = 0
       return true
     } catch let error as HttpFailure {
       PusherLog.e("\(item.kind.rawValue) failed: HTTP \(error.code) \(error.body)")
-      if item.kind == .hello {
-        onHelloComplete?(PusherConfig.resolveClientId())
-      }
       let retryable = error.code == 408 || error.code == 429 || error.code >= 500
       if !retryable {
         PusherConfig.removePending(item)
         return true
       }
+      retryAfter = error.retryAfter
     } catch {
       PusherLog.e("\(item.kind.rawValue) failed: \(error)")
-      if item.kind == .hello {
-        onHelloComplete?(PusherConfig.resolveClientId())
-      }
     }
 
     PusherConfig.enqueuePending(item)
-    scheduleRetry()
+    scheduleRetry(retryAfter: retryAfter)
     return false
   }
 
-  private static func scheduleRetry() {
+  private static func scheduleRetry(retryAfter: TimeInterval? = nil) {
     guard !retryScheduled else { return }
     retryScheduled = true
-    let delay = retryDelays[min(attempt, retryDelays.count - 1)]
-    attempt += 1
+    let base: TimeInterval
+    if let retryAfter {
+      base = retryAfter
+    } else {
+      base = retryDelays[min(attempt, retryDelays.count - 1)]
+      attempt += 1
+    }
+    let jitter = Double.random(in: 0...max(1.0, base * 0.25))
+    let delay = base + jitter
     PusherLog.d("retry in \(Int(delay))s")
     queue.asyncAfter(deadline: .now() + delay) {
       retryScheduled = false
@@ -216,7 +223,7 @@ public enum PusherClient {
     }
   }
 
-  private static func post(_ item: PusherPending) throws {
+  private static func post(_ item: PusherPending, shortTimeout: Bool = false) throws {
     guard let projectId = PusherConfig.projectId(), let statsKey = PusherConfig.statsKey() else {
       throw NSError(domain: "Pusher", code: -1, userInfo: [NSLocalizedDescriptionKey: "config missing"])
     }
@@ -226,25 +233,24 @@ public enum PusherClient {
       throw NSError(domain: "Pusher", code: -4, userInfo: [NSLocalizedDescriptionKey: "clientId unavailable"])
     }
 
-    let fields = PusherConfig.deviceFields()
     var body: [String: Any] = [
       "clientId": clientId,
       "platform": "ios",
-      "locale": item.locale ?? Locale.current.identifier,
-      "isEmulator": fields.isEmulator,
-      "debugMode": fields.debugMode,
-      "appVersionCode": fields.appVersionCode,
-      "sdkVersion": PusherConfig.sdkVersion,
-      "osVersion": fields.osVersion,
-      "appVersion": fields.appVersion,
-      "brand": fields.brand,
-      "model": fields.model,
     ]
 
     let path: String
     if item.kind == .hello {
+      let fields = PusherConfig.deviceFields()
+      body["locale"] = item.locale ?? Locale.current.identifier
+      body["isEmulator"] = fields.isEmulator
+      body["debugMode"] = fields.debugMode
+      body["appVersionCode"] = fields.appVersionCode
+      body["sdkVersion"] = PusherConfig.sdkVersion
+      body["osVersion"] = fields.osVersion
+      body["appVersion"] = fields.appVersion
+      body["brand"] = fields.brand
+      body["model"] = fields.model
       if let token = item.token { body["token"] = token }
-      if let hwClient = PusherConfig.client() { body["client"] = hwClient }
       path = "/\(projectId)/hi"
     } else {
       body["status"] = item.status
@@ -273,9 +279,11 @@ public enum PusherClient {
 
     PusherLog.d("POST start \(url) body=\(raw)")
 
+    // Keep NSE notification display responsive on dead networks; pending queue retries later.
+    let timeout: TimeInterval = shortTimeout ? 4 : 15
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
-    request.timeoutInterval = 15
+    request.timeoutInterval = timeout
     request.setValue("application/json", forHTTPHeaderField: "content-type")
     request.setValue("\(timestamp)", forHTTPHeaderField: "x-timestamp")
     request.setValue(signature, forHTTPHeaderField: "x-signature")
@@ -285,10 +293,14 @@ public enum PusherClient {
     var requestError: Error?
     var statusCode = -1
     var responseBody = ""
+    var retryAfter: TimeInterval?
 
     let task = URLSession.shared.dataTask(with: request) { data, response, error in
       requestError = error
-      statusCode = (response as? HTTPURLResponse)?.statusCode ?? -1
+      if let http = response as? HTTPURLResponse {
+        statusCode = http.statusCode
+        retryAfter = parseRetryAfter(http.value(forHTTPHeaderField: "retry-after"))
+      }
       if let data, let text = String(data: data, encoding: .utf8) {
         responseBody = text
       }
@@ -296,7 +308,7 @@ public enum PusherClient {
     }
     task.resume()
 
-    if (semaphore.wait(timeout: .now() + 15) == .timedOut) {
+    if semaphore.wait(timeout: .now() + timeout) == .timedOut {
       task.cancel()
       throw URLError(.timedOut)
     }
@@ -306,20 +318,39 @@ public enum PusherClient {
 
     PusherLog.d("POST response path=\(path) http=\(statusCode) body=\(responseBody)")
     if statusCode < 200 || statusCode > 299 {
-      throw HttpFailure(code: statusCode, body: responseBody)
+      throw HttpFailure(code: statusCode, body: responseBody, retryAfter: retryAfter)
     }
 
-    if item.kind == .hello {
-      let resolvedClientId = extractClientId(from: responseBody) ?? clientId
-      if resolvedClientId != clientId {
-        PusherConfig.saveClientId(resolvedClientId)
-        PusherLog.d("clientId updated from server: \(resolvedClientId)")
-      }
-      onHelloComplete?(resolvedClientId)
-    }
+    try checkLegacyEnvelopeError(responseBody)
   }
 
-  private static func extractClientId(from responseBody: String) -> String? {
-    return trimmed(responseBody)?.lowercased()
+  /// Guards against older server versions that returned HTTP 200 with `{"status":false}`.
+  private static func checkLegacyEnvelopeError(_ responseBody: String) throws {
+    let text = responseBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard text.hasPrefix("{"),
+          let data = text.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let status = json["status"] as? Bool,
+          !status else {
+      return
+    }
+    let message = (json["message"] as? String) ?? "Server rejected request"
+    let lower = message.lowercased()
+    let code: Int
+    if lower.contains("too many") {
+      code = 429
+    } else if lower.contains("something went wrong") {
+      code = 500
+    } else {
+      code = 400
+    }
+    throw HttpFailure(code: code, body: message, retryAfter: nil)
+  }
+
+  private static func parseRetryAfter(_ header: String?) -> TimeInterval? {
+    guard let raw = trimmed(header), let seconds = Double(raw), seconds.isFinite else {
+      return nil
+    }
+    return min(max(seconds, 1), 300)
   }
 }

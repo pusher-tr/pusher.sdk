@@ -10,11 +10,6 @@ public class PusherPlugin: NSObject, FlutterPlugin {
     )
     let instance = PusherPlugin()
     registrar.addMethodCallDelegate(instance, channel: channel)
-    PusherClient.onHelloComplete = { resolvedId in
-      DispatchQueue.main.async {
-        channel.invokeMethod("onHelloReady", arguments: resolvedId)
-      }
-    }
     PusherConfig.syncLogging()
     PusherLog.d("plugin registered")
   }
@@ -83,8 +78,7 @@ public class PusherPlugin: NSObject, FlutterPlugin {
       osVersion: stringArg(args, "osVersion"),
       appVersion: stringArg(args, "appVersion"),
       brand: stringArg(args, "brand"),
-      model: stringArg(args, "model"),
-      client: stringArg(args, "client")
+      model: stringArg(args, "model")
     )
   }
 

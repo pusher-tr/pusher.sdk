@@ -22,14 +22,16 @@
     var key = 'pusher.clientId';
     var id = '';
     try {
-      id = localStorage.getItem(key) || '';
+      id = trim(localStorage.getItem(key)).toLowerCase();
     } catch (error) {
       id = '';
     }
     if (!id) {
-      id = (root.crypto && crypto.randomUUID)
-        ? crypto.randomUUID()
-        : String(Date.now()) + Math.random().toString(16).slice(2);
+      id = (
+        root.crypto && crypto.randomUUID
+          ? crypto.randomUUID()
+          : String(Date.now()) + Math.random().toString(16).slice(2)
+      ).toLowerCase();
       try {
         localStorage.setItem(key, id);
       } catch (error) {
@@ -37,16 +39,6 @@
       }
     }
     return id;
-  }
-
-  function saveClientId(nextId) {
-    var clean = trim(nextId).toLowerCase();
-    if (!clean || clean === 'null') return;
-    try {
-      localStorage.setItem('pusher.clientId', clean);
-    } catch (error) {
-      /* private mode */
-    }
   }
 
   function bytesToBase64(bytes) {
@@ -85,8 +77,13 @@
   var pendingMaxAgeMs = 48 * 60 * 60 * 1000;
   var pendingStorageKey = 'pusher.pending_queue';
   var memoryPending = [];
+  var scheduledKeys = {};
   var retryAttempt = 0;
   var retryTimer = null;
+
+  function itemKey(item) {
+    return item.kind === 'hello' ? 'hello' : 'r:' + item.nid + ':' + item.status;
+  }
 
   function readPending() {
     var now = Date.now();
@@ -158,11 +155,18 @@
     writePending(next);
   }
 
-  function scheduleRetry() {
+  function scheduleRetry(retryAfterSeconds) {
     if (retryTimer !== null) return;
-    var idx = Math.min(retryAttempt, retryDelaysSeconds.length - 1);
-    var delayMs = retryDelaysSeconds[idx] * 1000;
-    retryAttempt += 1;
+    var base;
+    if (typeof retryAfterSeconds === 'number' && retryAfterSeconds > 0) {
+      base = retryAfterSeconds;
+    } else {
+      var idx = Math.min(retryAttempt, retryDelaysSeconds.length - 1);
+      base = retryDelaysSeconds[idx];
+      retryAttempt += 1;
+    }
+    var jitter = Math.random() * Math.max(1, base * 0.25);
+    var delayMs = Math.round((base + jitter) * 1000);
     retryTimer = setTimeout(function () {
       retryTimer = null;
       flushPending();
@@ -170,24 +174,24 @@
   }
 
   function sendPendingItem(item) {
-    var fields = deviceFields({ token: item.token });
+    var payload;
     var path;
+    var keepalive = false;
     if (item.kind === 'hello') {
-      if (!fields.token) delete fields.token;
+      payload = deviceFields({ token: item.token });
+      if (!payload.token) delete payload.token;
       path = '/' + projectId + '/hi';
     } else {
-      delete fields.token;
-      fields.status = item.status;
+      payload = {
+        clientId: clientId(),
+        platform: 'web',
+        status: item.status,
+      };
       path = '/' + projectId + '/n/' + item.nid;
+      keepalive = true;
     }
-    return post(statsBaseUrl, path, fields).then(
+    return post(statsBaseUrl, path, payload, { keepalive: keepalive }).then(
       function (res) {
-        if (item.kind === 'hello' && typeof res === 'string') {
-          var resolved = trim(res);
-          if (resolved && resolved.toLowerCase() !== clientId().toLowerCase()) {
-            saveClientId(resolved);
-          }
-        }
         removePending(item);
         retryAttempt = 0;
         return res;
@@ -200,7 +204,7 @@
           throw err;
         }
         enqueuePending(item);
-        scheduleRetry();
+        scheduleRetry(err && err.retryAfter);
         throw err;
       }
     );
@@ -212,18 +216,38 @@
     writePending(items);
     var chain = Promise.resolve();
     items.forEach(function (item) {
+      var key = itemKey(item);
+      if (scheduledKeys[key]) return;
       chain = chain.then(function () {
-        return sendPendingItem(item);
+        if (scheduledKeys[key]) return;
+        scheduledKeys[key] = true;
+        return sendPendingItem(item).then(
+          function (res) {
+            delete scheduledKeys[key];
+            return res;
+          },
+          function (err) {
+            delete scheduledKeys[key];
+            throw err;
+          }
+        );
       });
     });
     return chain.catch(function () {});
   }
 
-  function post(baseUrl, path, payload) {
+  function parseRetryAfter(headerValue) {
+    if (!headerValue) return null;
+    var seconds = parseInt(trim(headerValue), 10);
+    if (!isFinite(seconds) || seconds <= 0) return null;
+    return Math.min(Math.max(seconds, 1), 300);
+  }
+
+  function post(baseUrl, path, payload, opts) {
     requireInit();
     var body = JSON.stringify(payload);
     return sign('POST', path, body).then(function (signed) {
-      return fetch(baseUrl + '/v1' + path, {
+      var init = {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -231,11 +255,18 @@
           'x-signature': signed.signature,
         },
         body: body,
-      });
+      };
+      if (opts && opts.keepalive) {
+        init.keepalive = true;
+      }
+      return fetch(baseUrl + '/v1' + path, init);
     }).then(function (response) {
       if (response.status === 204) {
         return null;
       }
+      var retryAfter = parseRetryAfter(
+        response.headers && response.headers.get && response.headers.get('retry-after')
+      );
       return response.text().then(function (text) {
         var trimmed = trim(text);
         var parsed = trimmed;
@@ -250,7 +281,19 @@
           var msg = (parsed && typeof parsed === 'object' && parsed.message) || ('HTTP ' + response.status);
           var err = new Error(msg);
           err.status = response.status;
+          if (retryAfter !== null) err.retryAfter = retryAfter;
           throw err;
+        }
+        if (parsed && typeof parsed === 'object' && parsed.status === false) {
+          var apiMsg = parsed.message || 'Server rejected request';
+          var lower = String(apiMsg).toLowerCase();
+          var apiErr = new Error(apiMsg);
+          apiErr.status = lower.indexOf('too many') !== -1
+            ? 429
+            : lower.indexOf('something went wrong') !== -1
+              ? 500
+              : 400;
+          throw apiErr;
         }
         return parsed;
       });
@@ -268,7 +311,24 @@
         },
       });
     }).then(function (response) {
-      return response.json();
+      return response.text().then(function (text) {
+        var trimmed = trim(text);
+        var parsed = null;
+        if (trimmed) {
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch (e) {
+            parsed = null;
+          }
+        }
+        if (!response.ok) {
+          var msg = (parsed && parsed.message) || ('HTTP ' + response.status);
+          var err = new Error(msg);
+          err.status = response.status;
+          throw err;
+        }
+        return parsed;
+      });
     });
   }
 
@@ -288,6 +348,28 @@
       model: nav.userAgent ? String(nav.userAgent).slice(0, 120) : 'web',
       token: extra && extra.token ? trim(extra.token) : undefined,
     };
+  }
+
+  function submitItem(item, delayMs) {
+    var key = itemKey(item);
+    enqueuePending(item);
+    scheduledKeys[key] = true;
+    var start = delayMs > 0
+      ? new Promise(function (resolve) { setTimeout(resolve, delayMs); })
+      : Promise.resolve();
+    return start.then(function () {
+      return sendPendingItem(item).then(
+        function (res) {
+          delete scheduledKeys[key];
+          flushPending();
+          return res;
+        },
+        function (err) {
+          delete scheduledKeys[key];
+          throw err;
+        }
+      );
+    });
   }
 
   var Pusher = {
@@ -317,11 +399,7 @@
         token: options.token ? trim(options.token) : undefined,
         at: Date.now(),
       };
-      enqueuePending(item);
-      return sendPendingItem(item).then(function (res) {
-        flushPending();
-        return res;
-      });
+      return submitItem(item, 0);
     },
 
     receipt: function (options) {
@@ -340,23 +418,9 @@
         status: status,
         at: Date.now(),
       };
-      enqueuePending(item);
-      if (status === 1) {
-        // Spread delivered receipts across 0–15s (within ServiceWorker 30s waitUntil window).
-        var jitterMs = Math.floor(Math.random() * 15000);
-        return new Promise(function (resolve) {
-          setTimeout(resolve, jitterMs);
-        }).then(function () {
-          return sendPendingItem(item).then(function (res) {
-            flushPending();
-            return res;
-          });
-        });
-      }
-      return sendPendingItem(item).then(function (res) {
-        flushPending();
-        return res;
-      });
+      // Spread delivered receipts across 0-15s (within ServiceWorker 30s waitUntil window).
+      var delayMs = status === 1 ? Math.floor(Math.random() * 15000) : 0;
+      return submitItem(item, delayMs);
     },
 
     inbox: function () {

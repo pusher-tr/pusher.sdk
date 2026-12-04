@@ -8,7 +8,7 @@ enum NotificationStatus {
   /// User opened the notification.
   opened(2);
 
-  const NotificationStatus(this.id);
+  new(this.id);
 
   /// Integer sent on the stats receipt body.
   final int id;

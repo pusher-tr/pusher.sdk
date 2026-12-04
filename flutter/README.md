@@ -131,7 +131,7 @@ Sample JSON payloads collected from the client and sent to `stats.pusher.tr`:
   "isEmulator": false,
   "debugMode": false,
   "appVersionCode": "100",
-  "sdkVersion": "0.0.2",
+  "sdkVersion": "1.0.0",
   "token": "fcm_token_optional",
   "osVersion": "18.0",
   "appVersion": "1.0.0",
@@ -146,16 +146,7 @@ Sample JSON payloads collected from the client and sent to `stats.pusher.tr`:
 {
   "clientId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "platform": "ios",
-  "status": 1,
-  "locale": "tr_TR",
-  "isEmulator": false,
-  "debugMode": false,
-  "appVersionCode": "100",
-  "sdkVersion": "0.0.2",
-  "osVersion": "18.0",
-  "appVersion": "1.0.0",
-  "brand": "Apple",
-  "model": "iPhone 15 Pro"
+  "status": 1
 }
 ```
 *`status`: `1` = delivered, `2` = opened.*

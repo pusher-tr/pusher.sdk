@@ -9,27 +9,30 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 
 /// Native signed HTTP client for hello and notification receipts.
 ///
 /// A request that fails on the network, with 408, 429 or 5xx, is saved to a disk
-/// queue and retried with backoff for up to 48 hours. Other 4xx answers are final.
+/// queue and retried with jittered backoff for up to 48 hours. Other 4xx answers are final.
 object PusherClient {
   const val STATUS_DELIVERED = 1
   const val STATUS_OPENED = 2
 
-  /// Invoked when a `/hi` request succeeds with the resolved canonical `clientId`.
-  @Volatile
-  var onHelloComplete: ((String) -> Unit)? = null
-
+  private val nidPattern = Regex("^[A-Za-z0-9_-]{1,128}$")
   private val retryDelaysSeconds = longArrayOf(30, 120, 600, 1800, 3600)
 
-  private class HttpFailure(val code: Int, message: String) : IOException(message)
+  private class HttpFailure(
+    val code: Int,
+    message: String,
+    val retryAfterSeconds: Long? = null,
+  ) : IOException(message)
 
   private val executor = Executors.newSingleThreadScheduledExecutor()
-  private val deferredKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+  private val scheduledKeys = ConcurrentHashMap.newKeySet<String>()
 
   /// Touched only on [executor].
   private var attempt = 0
@@ -50,15 +53,11 @@ object PusherClient {
     appVersion: String? = null,
     brand: String? = null,
     model: String? = null,
-    client: String? = null,
   ) {
     if (!PusherConfig.isReady(context)) {
       PusherLog.w("hello skip: config not ready")
-      onHelloComplete?.invoke(PusherConfig.resolveClientId(context))
       return
     }
-
-    PusherConfig.saveClient(context, client)
 
     if (isEmulator != null &&
       debugMode != null &&
@@ -96,11 +95,11 @@ object PusherClient {
     executor.execute { flush(app) }
   }
 
-  /// Posts one receipt when [nid] is present. [onDone] always fires once.
+  /// Posts one receipt when [nid] is valid. [onDone] always fires once.
   fun receipt(context: Context, nid: String, status: Int, onDone: (() -> Unit)? = null) {
     val trimmed = nid.trim()
 
-    if (trimmed.isEmpty() || (status != STATUS_DELIVERED && status != STATUS_OPENED)) {
+    if (!nidPattern.matches(trimmed) || (status != STATUS_DELIVERED && status != STATUS_OPENED)) {
       PusherLog.w("receipt skip: nid='$trimmed' status=$status")
       onDone?.invoke()
       return
@@ -138,16 +137,14 @@ object PusherClient {
     val delayMs = if (item.kind == PusherPending.KIND_RECEIPT && item.status == STATUS_DELIVERED) {
       // Spread delivered receipts within Android's 10s BroadcastReceiver.goAsync ANR window.
       val maxJitter = if (shortTimeout) 2_501L else 7_001L
-      java.util.concurrent.ThreadLocalRandom.current().nextLong(0, maxJitter)
+      ThreadLocalRandom.current().nextLong(0, maxJitter)
     } else {
       0L
     }
     val key = itemKey(item)
-    if (delayMs > 0L) {
-      deferredKeys.add(key)
-    }
+    scheduledKeys.add(key)
     executor.schedule({
-      deferredKeys.remove(key)
+      scheduledKeys.remove(key)
       val ok = try {
         send(app, item, shortTimeout)
       } finally {
@@ -166,7 +163,7 @@ object PusherClient {
     PusherLog.d("flushing ${items.size} pending")
 
     for (item in items) {
-      if (deferredKeys.contains(itemKey(item))) continue
+      if (scheduledKeys.contains(itemKey(item))) continue
       if (!send(app, item)) {
         return
       }
@@ -175,6 +172,7 @@ object PusherClient {
 
   /// True when the item is done (sent or rejected for good). False when queued for retry.
   private fun send(app: Context, item: PusherPending, shortTimeout: Boolean = false): Boolean {
+    var retryAfter: Long? = null
     try {
       post(app, item, shortTimeout)
       PusherConfig.removePending(app, item)
@@ -183,30 +181,29 @@ object PusherClient {
     } catch (error: HttpFailure) {
       val retryable = error.code == 408 || error.code == 429 || error.code >= 500
       PusherLog.e("${item.kind} failed: ${error.message}", error)
-      if (item.kind == PusherPending.KIND_HELLO) {
-        onHelloComplete?.invoke(PusherConfig.resolveClientId(app))
-      }
       if (!retryable) {
         PusherConfig.removePending(app, item)
         return true
       }
+      retryAfter = error.retryAfterSeconds
     } catch (error: Exception) {
       PusherLog.e("${item.kind} failed: ${error.message}", error)
-      if (item.kind == PusherPending.KIND_HELLO) {
-        onHelloComplete?.invoke(PusherConfig.resolveClientId(app))
-      }
     }
 
     PusherConfig.enqueuePending(app, item)
-    scheduleRetry(app)
+    scheduleRetry(app, retryAfter)
     return false
   }
 
-  private fun scheduleRetry(app: Context) {
+  private fun scheduleRetry(app: Context, retryAfterSeconds: Long? = null) {
     if (retryScheduled) return
     retryScheduled = true
-    val delay = retryDelaysSeconds[minOf(attempt, retryDelaysSeconds.lastIndex)]
-    attempt++
+    val base = retryAfterSeconds ?: retryDelaysSeconds[minOf(attempt, retryDelaysSeconds.lastIndex)]
+    if (retryAfterSeconds == null) {
+      attempt++
+    }
+    val jitterRange = (base / 4L).coerceAtLeast(1L)
+    val delay = base + ThreadLocalRandom.current().nextLong(0, jitterRange + 1L)
     PusherLog.d("retry in ${delay}s")
     executor.schedule({
       retryScheduled = false
@@ -220,24 +217,24 @@ object PusherClient {
     val statsKey = PusherConfig.statsKey(context)
       ?: throw IllegalStateException("statsKey is null")
 
-    val currentClientId = PusherConfig.resolveClientId(context)
-    val fields = PusherConfig.deviceFields(context)
+    val clientId = PusherConfig.resolveClientId(context)
     val body = JSONObject()
-      .put("clientId", currentClientId)
+      .put("clientId", clientId)
       .put("platform", "android")
-      .put("locale", item.locale ?: Locale.getDefault().toString())
-      .put("isEmulator", fields.isEmulator)
-      .put("debugMode", fields.debugMode)
-      .put("appVersionCode", fields.appVersionCode)
-      .put("sdkVersion", PusherConfig.SDK_VERSION)
-      .put("osVersion", fields.osVersion)
-      .put("appVersion", fields.appVersion)
-      .put("brand", fields.brand)
-      .put("model", fields.model)
 
     val path = if (item.kind == PusherPending.KIND_HELLO) {
+      val fields = PusherConfig.deviceFields(context)
+      body
+        .put("locale", item.locale ?: Locale.getDefault().toString())
+        .put("isEmulator", fields.isEmulator)
+        .put("debugMode", fields.debugMode)
+        .put("appVersionCode", fields.appVersionCode)
+        .put("sdkVersion", PusherConfig.SDK_VERSION)
+        .put("osVersion", fields.osVersion)
+        .put("appVersion", fields.appVersion)
+        .put("brand", fields.brand)
+        .put("model", fields.model)
       item.token?.let { body.put("token", it) }
-      PusherConfig.client(context)?.let { body.put("client", it) }
       "/$projectId/hi"
     } else {
       body.put("status", item.status)
@@ -273,25 +270,41 @@ object PusherClient {
 
       val code = connection.responseCode
       val responseBody = readBody(connection, code)
+      val retryAfter = parseRetryAfter(connection.getHeaderField("retry-after"))
       PusherLog.d("POST response path=$path http=$code body=$responseBody")
       if (code !in 200..299) {
-        throw HttpFailure(code, "HTTP $code: $responseBody")
+        throw HttpFailure(code, "HTTP $code: $responseBody", retryAfter)
       }
-      if (item.kind == PusherPending.KIND_HELLO) {
-        val resolvedClientId = extractClientId(responseBody) ?: currentClientId
-        if (resolvedClientId != currentClientId) {
-          PusherConfig.saveClientId(context, resolvedClientId)
-          PusherLog.d("clientId updated from server: $resolvedClientId")
-        }
-        onHelloComplete?.invoke(resolvedClientId)
-      }
+      checkLegacyEnvelopeError(responseBody)
     } finally {
       connection.disconnect()
     }
   }
 
-  private fun extractClientId(responseBody: String): String? {
-    return responseBody.trim().lowercase().takeIf { it.isNotEmpty() && it != "null" }
+  /// Guards against older server versions that returned HTTP 200 with `{"status":false}`.
+  private fun checkLegacyEnvelopeError(responseBody: String) {
+    val trimmed = responseBody.trim()
+    if (!trimmed.startsWith("{")) return
+    val json = try {
+      JSONObject(trimmed)
+    } catch (_: Exception) {
+      return
+    }
+    if (json.has("status") && !json.optBoolean("status", true)) {
+      val message = json.optString("message", "Server rejected request")
+      val lower = message.lowercase()
+      val code = when {
+        "too many" in lower -> 429
+        "something went wrong" in lower -> 500
+        else -> 400
+      }
+      throw HttpFailure(code, "API error: $message")
+    }
+  }
+
+  private fun parseRetryAfter(header: String?): Long? {
+    val seconds = header?.trim()?.toLongOrNull() ?: return null
+    return seconds.coerceIn(1L, 300L)
   }
 
   private fun readBody(connection: HttpURLConnection, code: Int): String {
